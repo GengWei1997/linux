@@ -1173,7 +1173,7 @@ static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
 
 	ctx->msg_sz = pkt_size;
 
-	if (ctx->fl->sctx->sid)
+	if (ctx->fl->sctx->sid && ctx->fl->pd != SENSORS_PD)
 		err = fastrpc_buf_alloc(ctx->fl, dev, pkt_size, &ctx->buf);
 	else
 		err = fastrpc_remote_heap_alloc(ctx->fl, dev, pkt_size, &ctx->buf);
@@ -2649,9 +2649,10 @@ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
 	/*
 	 * Audio PD (ADSP) is a static PD: cache the region so its lifetime
 	 * is tied to the rpmsg channel instead of being controlled by
-	 * userspace.
+	 * userspace.  The sensors PD also uses the reserved heap for its
+	 * message buffers, but uses it through the rpmsg channel lifetime.
 	 */
-	if (domain_id == ADSP_DOMAIN_ID) {
+	if (domain_id == ADSP_DOMAIN_ID || domain_id == SDSP_DOMAIN_ID) {
 		cctx->remote_heap_addr = res.start;
 		cctx->remote_heap_size = resource_size(&res);
 	}
@@ -2660,8 +2661,19 @@ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
 		return 0;
 
 	src_perms = BIT(QCOM_SCM_VMID_HLOS);
-	return qcom_scm_assign_mem(res.start, resource_size(&res), &src_perms,
+	err = qcom_scm_assign_mem(res.start, resource_size(&res), &src_perms,
 				  cctx->vmperms, cctx->vmcount);
+	if (domain_id == SDSP_DOMAIN_ID && err == -EINVAL) {
+		/*
+		 * Some firmware keeps the remote heap assigned across remote
+		 * restarts and rejects assigning what it already owns.  The
+		 * heap stays usable, so continue probing instead of leaving
+		 * the FastRPC node dead after a recovery.
+		 */
+		dev_warn(rdev, "remote heap already assigned\n");
+		err = 0;
+	}
+	return err;
 }
 
 static void fastrpc_notify_users(struct fastrpc_user *user)
