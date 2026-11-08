@@ -73,6 +73,13 @@ struct a6xx_info {
 	const struct a6xx_hfi_clx_table_v2_cmd *clx_tbl;
 	const struct a6xx_limits_tbl *limits_tbl;
 	u32 thinmem_config;
+	/**
+	 * @va_pad: VA padding granularity required by this GPU, 0 if none
+	 *
+	 * A640 needs every allocation aligned and padded to 64K because the
+	 * CCU over-fetches up to that granularity past the end of a buffer.
+	 */
+	u64 va_pad;
 };
 
 struct a6xx_gpu {
