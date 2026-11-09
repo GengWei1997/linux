@@ -2625,6 +2625,14 @@ static const struct of_device_id fastrpc_poll_supported_machines[] __maybe_unuse
 	{},
 };
 
+/*
+ * The TrustZone firmware accepts the assignment of the reserved remote heap
+ * only once per boot.  Later attempts are rejected with -EINVAL although the
+ * hypervisor keeps the original assignment, so remember that the heap is
+ * already handed to the remote and skip the redundant call on re-probe.
+ */
+static bool fastrpc_remote_heap_assigned;
+
 static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
 				     struct device *rdev, u32 domain_id)
 {
@@ -2660,19 +2668,30 @@ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
 	if (!cctx->vmcount)
 		return 0;
 
+	/*
+	 * The TrustZone firmware on SM8150 accepts the assignment of the
+	 * sensors PD reserved remote heap only once per boot.  Later
+	 * attempts, which is what the probe after a remote restart issues,
+	 * are rejected with -EINVAL even though the hypervisor keeps the
+	 * original assignment.  Skip the redundant call entirely.
+	 */
+	if (domain_id == SDSP_DOMAIN_ID && fastrpc_remote_heap_assigned)
+		return 0;
+
 	src_perms = BIT(QCOM_SCM_VMID_HLOS);
 	err = qcom_scm_assign_mem(res.start, resource_size(&res), &src_perms,
 				  cctx->vmperms, cctx->vmcount);
 	if (domain_id == SDSP_DOMAIN_ID && err == -EINVAL) {
 		/*
-		 * Some firmware keeps the remote heap assigned across remote
-		 * restarts and rejects assigning what it already owns.  The
-		 * heap stays usable, so continue probing instead of leaving
-		 * the FastRPC node dead after a recovery.
+		 * Something else, for instance a previous boot stage,
+		 * already handed the region to the remote.  That is a
+		 * usable state, keep going.
 		 */
-		dev_warn(rdev, "remote heap already assigned\n");
+		dev_dbg(rdev, "remote heap already assigned\n");
 		err = 0;
 	}
+	if (!err && domain_id == SDSP_DOMAIN_ID)
+		fastrpc_remote_heap_assigned = true;
 	return err;
 }
 
@@ -2848,7 +2867,15 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 		fastrpc_notify_users(user);
 	spin_unlock_irqrestore(&cctx->lock, flags);
 
-	if (cctx->remote_heap_size && cctx->vmcount) {
+	/*
+	 * The remote heap is not handed back here.  The channel is torn down
+	 * when the remote restarts, and the remote keeps the heap across the
+	 * restart: TrustZone refuses to move a region the remote still owns
+	 * and the next probe reuses the existing assignment.  Handing it back
+	 * would only revoke the access the recovering remote needs.
+	 */
+	if (cctx->domain_id != SDSP_DOMAIN_ID && cctx->remote_heap_size &&
+	    cctx->vmcount) {
 		u64 src_perms = 0;
 		int err, i;
 		struct qcom_scm_vmperm dst_perms;
